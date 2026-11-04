@@ -2,6 +2,7 @@
 """End-to-end tests for the reasoning-effort proxy (no pytest needed)."""
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -14,6 +15,9 @@ ROOT = os.path.dirname(HERE)
 
 PROXY_PORT, BACKEND_PORT, SIDECAR_PORT, CREATIVE_PORT = 18080, 18081, 18082, 18083
 BASE = f"http://127.0.0.1:{PROXY_PORT}"
+# T16/T17 scenario: llama.cpp-style stream open (role-only chunk +
+# keepalives BEFORE the first real token), on its own ports
+RO_PROXY_PORT, RO_BACKEND_PORT, RO_SIDECAR_PORT = 18090, 18091, 18092
 
 procs: list[subprocess.Popen] = []
 failures: list[str] = []
@@ -477,6 +481,147 @@ def main() -> int:
         "T15 routing block still announced on the current turn",
         "===== CHOIX DU ROUTEUR =====" in r15_reasoning,
         r15_reasoning[:200],
+    )
+
+    # ---- T16/T17: llama.cpp stream-open behaviour (role-only chunk +
+    # keepalives BEFORE the first real token, as with slow-prefill models
+    # such as GLM): the routing block must stay open through the opening
+    # chunk and the keepalives, and the TTFT must be measured at the first
+    # REAL token (GLM-style thinking), not at the stream open. ----
+    print("\n== T16: opening role-only chunk + keepalives do NOT close the block ==")
+    start(
+        "roleonly-backend",
+        "roleonly_backend.py",
+        {"PORT": str(RO_BACKEND_PORT), "PREFILL_DELAY": "1.0"},
+        RO_BACKEND_PORT,
+    )
+    start("sidecar-2", "mock_sidecar.py", {"PORT": str(RO_SIDECAR_PORT)}, RO_SIDECAR_PORT)
+    start(
+        "proxy-2",
+        os.path.join(ROOT, "proxy.py"),
+        {
+            "PROXY_PORT": str(RO_PROXY_PORT),
+            "LLAMA_BACKEND": f"http://127.0.0.1:{RO_BACKEND_PORT}",
+            "SIDECAR_BASE_URL": f"http://127.0.0.1:{RO_SIDECAR_PORT}/v1",
+            "SIDECAR_MODEL": "sidecar-mini",
+            "SIDECAR_TIMEOUT": "5",
+            "EFFORTS": "low medium xhigh",
+        },
+        RO_PROXY_PORT,
+    )
+    client16 = httpx.Client(timeout=30)
+
+    def sse_events(text: str) -> list[tuple[str, object]]:
+        """Ordered (kind, info) markers of an SSE body, kind being one of:
+        keepalive / announce / close / open / token_reasoning /
+        token_content / done. The close event carries the TTFT value."""
+        events: list[tuple[str, object]] = []
+        for line in text.splitlines():
+            if line.startswith(":"):
+                events.append(("keepalive", None))
+                continue
+            if not line.startswith("data: "):
+                continue
+            payload = line[6:].strip()
+            if payload == "[DONE]":
+                events.append(("done", None))
+                continue
+            try:
+                d = json.loads(payload)
+            except Exception:
+                continue
+            if str(d.get("id", "")).startswith("rproxy-"):
+                reasoning = "".join(
+                    (c.get("delta") or {}).get("reasoning", "")
+                    for c in d.get("choices") or []
+                )
+                if "===== FIN =====" in reasoning:
+                    m = re.search(r"TTFT:\s*([0-9.]+)\s*s", reasoning)
+                    events.append(("close", float(m.group(1)) if m else None))
+                else:
+                    events.append(("announce", None))
+                continue
+            delta = {}
+            for c in d.get("choices") or []:
+                if isinstance(c, dict) and isinstance(c.get("delta"), dict):
+                    delta = c["delta"]
+                    break
+            if delta.get("role") == "assistant" and delta.get("content") == "":
+                events.append(("open", None))
+            elif "reasoning_content" in delta:
+                events.append(("token_reasoning", delta["reasoning_content"]))
+            elif delta.get("reasoning"):
+                events.append(("token_reasoning", delta["reasoning"]))
+            elif delta.get("content"):
+                events.append(("token_content", delta["content"]))
+            else:
+                events.append(("other", None))
+        return events
+
+    r16 = client16.post(
+        f"http://127.0.0.1:{RO_PROXY_PORT}/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "a deep quantum question"}], "stream": True},
+    )
+    ev16 = sse_events(r16.text)
+    kinds16 = [k for k, _ in ev16]
+    check("T16 status 200", r16.status_code == 200, str(r16.status_code))
+    check(
+        "T16 routing block announced and closed",
+        "announce" in kinds16 and "close" in kinds16,
+        str(kinds16),
+    )
+    check("T16 opening role-only chunk forwarded", "open" in kinds16, str(kinds16))
+    check("T16 keepalives forwarded", kinds16.count("keepalive") == 2, str(kinds16))
+    i_open16 = kinds16.index("open")
+    i_keep16 = kinds16.index("keepalive")
+    i_close16 = kinds16.index("close")
+    i_think16 = kinds16.index("token_reasoning")
+    i_content16 = kinds16.index("token_content")
+    check(
+        "T16 close AFTER keepalives, BEFORE the first real token",
+        i_open16 < i_keep16 < i_close16 < i_think16 < i_content16,
+        str(kinds16),
+    )
+    ttft16 = ev16[i_close16][1]
+    check(
+        "T16 TTFT measured at the first real token (>= prefill delay)",
+        isinstance(ttft16, float) and ttft16 >= 0.8,
+        f"ttft={ttft16}",
+    )
+    reasoning16 = [v for k, v in ev16 if k == "token_reasoning"]
+    content16 = [v for k, v in ev16 if k == "token_content"]
+    check("T16 GLM thinking forwarded intact", "*pense*" in reasoning16, str(reasoning16))
+    check("T16 content forwarded intact", "Bonjour" in content16, str(content16))
+
+    # Same backend, first token via delta.reasoning (Open WebUI style):
+    # the block must close there too, at the same place.
+    print("\n== T17: first token via delta.reasoning also closes the block ==")
+    r17 = client16.post(
+        f"http://127.0.0.1:{RO_PROXY_PORT}/v1/chat/completions?mode=reasoning",
+        json={"messages": [{"role": "user", "content": "a deep quantum question"}], "stream": True},
+    )
+    ev17 = sse_events(r17.text)
+    kinds17 = [k for k, _ in ev17]
+    check("T17 status 200", r17.status_code == 200, str(r17.status_code))
+    check("T17 close present", "close" in kinds17, str(kinds17))
+    try:
+        i_open17 = kinds17.index("open")
+        i_keep17 = kinds17.index("keepalive")
+        i_close17 = kinds17.index("close")
+        i_think17 = kinds17.index("token_reasoning")
+    except ValueError:
+        i_open17 = i_keep17 = i_close17 = i_think17 = -1
+    check(
+        "T17 close after keepalives, before the reasoning token",
+        -1 not in (i_open17, i_keep17, i_close17, i_think17)
+        and i_open17 < i_keep17 < i_close17 < i_think17,
+        str(kinds17),
+    )
+    ttft17 = ev17[i_close17][1] if i_close17 >= 0 else None
+    check(
+        "T17 TTFT measured at the first real token (>= prefill delay)",
+        isinstance(ttft17, float) and ttft17 >= 0.8,
+        f"ttft={ttft17}",
     )
 
     # ---- T9: sidecar dead -> fallback DEFAULT_REASONING_EFFORT=medium ----
