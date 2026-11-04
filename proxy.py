@@ -197,6 +197,58 @@ def _route_close(ttft: float | None = None) -> list[str]:
     return ["\n" + ttft_line + "===== FIN =====\n"]
 
 
+# The "routing block" is injected into the assistant's reasoning before
+# the first backend byte. Open WebUI stores that reasoning in the
+# conversation history and resends it on the next turn — a thinking model
+# then imitates the block (emitting its own "choice of router" header with
+# a made-up TTFT). Strip the block from the history so the backend never
+# sees it.
+_ROUTING_BLOCK_RE = re.compile(
+    r"\n*===== CHOIX DU ROUTEUR =====\n.*?===== FIN =====\n?",
+    re.DOTALL,
+)
+
+
+def _strip_routing_block(text: str) -> str:
+    """Remove any complete injected routing block from a text."""
+    return _ROUTING_BLOCK_RE.sub("", text)
+
+
+def _sanitize_history(body: dict) -> bool:
+    """Remove the injected routing block from every message in the history.
+
+    The block lives in the assistant's ``reasoning`` (and, depending on the
+    client, may also appear in ``content``). Thinking models imitate what
+    they see in prior turns, so the block must never reach the backend.
+
+    Returns True when the body was mutated — the caller must then
+    re-serialize it before forwarding.
+    """
+    msgs = body.get("messages")
+    if not isinstance(msgs, list):
+        return False
+    changed = False
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        for field in ("content", "reasoning", "reasoning_content"):
+            v = m.get(field)
+            if isinstance(v, str):
+                new = _strip_routing_block(v)
+                if new != v:
+                    m[field] = new
+                    changed = True
+            elif isinstance(v, list):
+                # OpenAI "parts" style content: [{"type": "text", ...}]
+                for p in v:
+                    if isinstance(p, dict) and isinstance(p.get("text"), str):
+                        new = _strip_routing_block(p["text"])
+                        if new != p["text"]:
+                            p["text"] = new
+                            changed = True
+    return changed
+
+
 def _sse_data_chunk(sse_event: bytes) -> dict | None:
     """Return the parsed JSON of the event's ``data:`` line, or None when
     the event is not a JSON chunk (keepalive comment, ``[DONE]``…).
@@ -670,6 +722,14 @@ async def proxy(request: Request, path: str):
         if isinstance(parsed, dict):
             body = parsed
 
+    # Open WebUI resends the assistant's reasoning on the next turn, and
+    # thinking models imitate the injected routing block (emitting their
+    # own "choice of router" header with a made-up TTFT). Strip the block
+    # from the history so neither the backend nor the sidecar ever see it.
+    history_sanitized = False
+    if body is not None:
+        history_sanitized = _sanitize_history(body)
+
     # Creative tasks may be routed to a dedicated backend; decide before
     # building the outbound request.
     target_client: httpx.AsyncClient = backend
@@ -767,6 +827,10 @@ async def proxy(request: Request, path: str):
                 log.info("no effort -> forwarding as-is (source=%s)", source)
 
     # ---- transparent forwarding (streaming or not) ----
+    if history_sanitized and forwarded is raw:
+        # No effort injection happened, so the sanitized body has not been
+        # re-serialized yet — forward it instead of the raw bytes.
+        forwarded = json.dumps(body).encode()
     log.debug("%s %s -> %s", request.method, request.url.path, target)
     client_req = target_client.build_request(
         request.method,

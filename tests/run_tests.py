@@ -426,6 +426,59 @@ def main() -> int:
         r14s_reasoning[-300:],
     )
 
+    # ---- T15: routing block stripped from the history before forwarding ----
+    # Open WebUI resends the assistant's reasoning (which contains the
+    # proxy's injected routing block) on the next turn. The proxy must
+    # remove it so the backend LLM never sees it — otherwise thinking
+    # models imitate the block (duplicate "choice of router" with a
+    # made-up TTFT).
+    print("\n== T15: routing block stripped from history (invisible to the LLM) ==")
+    routing_block = (
+        "\n===== CHOIX DU ROUTEUR =====\n"
+        "T\u00e2che: reasoning\n"
+        "Effort: low (\u00e9chelle raisonnement)\n"
+        "D\u00e9cision: sidecar (LLM d'analyse)\n"
+        f"Backend: http://127.0.0.1:{BACKEND_PORT}/v1/chat/completions\n"
+        "\nTTFT: 22.60 s\n"
+        "===== FIN =====\n"
+    )
+    r15 = client.post(
+        f"{BASE}/v1/chat/completions",
+        json={
+            "messages": [
+                {"role": "user", "content": "quelle est la capitale de la France ?"},
+                {
+                    "role": "assistant",
+                    "content": "La capitale de la France est Paris.",
+                    "reasoning": routing_block + "Je r\u00e9ponds simplement : Paris.",
+                },
+                {"role": "user", "content": "et de l'Italie ?"},
+            ],
+            "stream": True,
+        },
+    )
+    check("T15 status 200", r15.status_code == 200, str(r15.status_code))
+    received15 = client.get(f"http://127.0.0.1:{BACKEND_PORT}/received").json()["bodies"][-1]
+    assistant15 = next(m for m in received15["messages"] if m.get("role") == "assistant")
+    check(
+        "T15 routing block stripped from assistant reasoning",
+        "===== CHOIX DU ROUTEUR =====" not in assistant15.get("reasoning", ""),
+        assistant15.get("reasoning", "")[:120],
+    )
+    check(
+        "T15 model's own reasoning preserved",
+        "Je r\u00e9ponds simplement : Paris." in assistant15.get("reasoning", ""),
+        assistant15.get("reasoning", ""),
+    )
+    # the block must still be announced on the CURRENT turn (visible to the
+    # user, invisible to the LLM)
+    r15_reasoning = "".join(sse_reasoning(r15.text))
+    check(
+        "T15 routing block still announced on the current turn",
+        "===== CHOIX DU ROUTEUR =====" in r15_reasoning,
+        r15_reasoning[:200],
+    )
+
     # ---- T9: sidecar dead -> fallback DEFAULT_REASONING_EFFORT=medium ----
     print("\n== T9: sidecar dead -> fallback effort ==")
     sidecar_proc = procs[0]  # started first
