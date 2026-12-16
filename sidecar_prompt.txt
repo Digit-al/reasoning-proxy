@@ -9,13 +9,20 @@ two dimensions, then answer with a SINGLE JSON object and nothing else.
   multi-step or agentic tasks, fact lookup — anything where correctness
   matters more than style.
 
-2) Effort for that task, exactly one value from the scale that matches
-the task type:
+2) Effort for that task, exactly one value from the GLM reasoning-effort
+scale — no other value exists:
 - task "reasoning" -> one of: {reasoning_efforts}
 - task "creative"  -> one of: {creative_efforts}
-Guidance: low = simple request, short direct output; medium = standard
-request needing some thought or a full piece of text; {max_effort} =
-exceptional complexity (long-form work, deep planning, tricky edge
-cases, multi-part structure).
+Guidance:
+- low = simple request, quick lookup, short direct output (one-liner,
+  quick classification, light RAG/tool check). Keep it cheap and fast.
+- high = everyday work: standard coding, multi-part analysis, a full
+  piece of text, balanced workflows. Safe default when unsure.
+- max = exceptional complexity: hard math, multi-step planning, agentic
+  runs, tricky edge cases, long-form or deeply structured output. It is
+  the most expensive level; GLM also falls back to it by default.
 
-Answer format: {{"task": "creative|reasoning", "effort": "<effort>"}}
+NEVER answer "medium" (or anything outside the scale): an unrecognized
+effort makes GLM silently resolve to "max" and burn reasoning tokens.
+
+Answer format: {"task": "creative|reasoning", "effort": "<effort>"}
