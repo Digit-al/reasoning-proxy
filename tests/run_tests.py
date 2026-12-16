@@ -18,6 +18,10 @@ BASE = f"http://127.0.0.1:{PROXY_PORT}"
 # T16/T17 scenario: llama.cpp-style stream open (role-only chunk +
 # keepalives BEFORE the first real token), on its own ports
 RO_PROXY_PORT, RO_BACKEND_PORT, RO_SIDECAR_PORT = 18090, 18091, 18092
+# T19/T20 scenario: llama.cpp decision-model sidecar (/v1/systemone) on
+# its own ports (mock + two proxy setups: trusted / low confidence)
+SYS1_PORT, DM_PROXY_PORT, DM_BACKEND_PORT = 18093, 18094, 18095
+SYS1LC_PORT, LC_PROXY_PORT, LC_BACKEND_PORT = 18096, 18097, 18098
 
 procs: list[subprocess.Popen] = []
 failures: list[str] = []
@@ -657,6 +661,122 @@ def main() -> int:
         "T18 meta-question effort low (quick lookup, not max)",
         "Effort: low" in r18_reasoning,
         r18_reasoning[:400],
+    )
+
+    # ---- T19/T20: decision-model sidecar (/v1/systemone) ----
+    # The proxy routes through a llama.cpp decision model that scores the
+    # task (choice with DESCRIBED criteria) and the effort (score over the
+    # EFFORTS scale) in one forward pass, gated by a confidence threshold.
+    # The meta-question (which merely CONTAINS the words "creative" and
+    # "reasoning") must be classified by intent -> reasoning, not lexically.
+    print("\n== T19: decision-model sidecar classifies the meta-question by intent ==")
+    start("systemone-mock", "systemone_backend.py", {"PORT": str(SYS1_PORT)}, SYS1_PORT)
+    start(
+        "dm-backend",
+        "mock_backend.py",
+        {"PORT": str(DM_BACKEND_PORT), "MODEL_ID": "mock-model"},
+        DM_BACKEND_PORT,
+    )
+    start(
+        "proxy-3",
+        os.path.join(ROOT, "proxy.py"),
+        {
+            "PROXY_PORT": str(DM_PROXY_PORT),
+            "LLAMA_BACKEND": f"http://127.0.0.1:{DM_BACKEND_PORT}",
+            "SIDECAR_SYSTEMONE_URL": f"http://127.0.0.1:{SYS1_PORT}/v1/systemone",
+            "SIDECAR_MIN_CONFIDENCE": "0.5",
+            "EFFORTS": "low medium xhigh",
+            "DEFAULT_REASONING_EFFORT": "medium",
+        },
+        DM_PROXY_PORT,
+    )
+    client19 = httpx.Client(timeout=30)
+    r19 = client19.post(
+        f"http://127.0.0.1:{DM_PROXY_PORT}/v1/chat/completions",
+        json={
+            "messages": [
+                {"role": "user", "content": "comment sont classifiées les questions générales journalières ? creative ou reasoning ?"}
+            ],
+            "stream": True,
+        },
+    )
+    check("T19 status 200", r19.status_code == 200, str(r19.status_code))
+    reasoning19 = "".join(sse_reasoning(r19.text))
+    check(
+        "T19 meta-question -> Tâche: reasoning, source sidecar",
+        "Tâche: reasoning" in reasoning19 and "sidecar" in reasoning19,
+        reasoning19[:200],
+    )
+    received19 = client19.get(f"http://127.0.0.1:{DM_BACKEND_PORT}/received").json()["bodies"]
+    check(
+        "T19 effort injected (score 1 -> medium)",
+        (received19[-1].get("chat_template_kwargs") or {}).get("reasoning_effort") == "medium",
+        json.dumps(received19[-1].get("chat_template_kwargs")),
+    )
+    sys1_call = client19.get(f"http://127.0.0.1:{SYS1_PORT}/calls").json()
+    check("T19 decision model consulted once", sys1_call["count"] == 1, str(sys1_call["count"]))
+    payload19 = json.dumps(sys1_call["last"]).lower()
+    check(
+        "T19 task is a choice with DESCRIBED criteria",
+        "does the user want creative writing" in payload19
+        and "correctness matters more than style" in payload19,
+        payload19[:300],
+    )
+    check(
+        "T19 effort is a score over the EFFORTS scale",
+        "how much reasoning effort" in payload19 and "agentic runs" in payload19,
+        payload19[:300],
+    )
+
+    # ---- T20: low-confidence decision model -> default-effort fallback ----
+    print("\n== T20: decision model confidence below threshold -> fallback ==")
+    start(
+        "systemone-lowconf",
+        "systemone_backend.py",
+        {"PORT": str(SYS1LC_PORT), "SYS1_CONFIDENCE": "0.2"},
+        SYS1LC_PORT,
+    )
+    start(
+        "lc-backend",
+        "mock_backend.py",
+        {"PORT": str(LC_BACKEND_PORT), "MODEL_ID": "mock-model"},
+        LC_BACKEND_PORT,
+    )
+    start(
+        "proxy-4",
+        os.path.join(ROOT, "proxy.py"),
+        {
+            "PROXY_PORT": str(LC_PROXY_PORT),
+            "LLAMA_BACKEND": f"http://127.0.0.1:{LC_BACKEND_PORT}",
+            "SIDECAR_SYSTEMONE_URL": f"http://127.0.0.1:{SYS1LC_PORT}/v1/systemone",
+            "SIDECAR_MIN_CONFIDENCE": "0.5",
+            "EFFORTS": "low medium xhigh",
+            "DEFAULT_REASONING_EFFORT": "medium",
+        },
+        LC_PROXY_PORT,
+    )
+    client20 = httpx.Client(timeout=30)
+    r20 = client20.post(
+        f"http://127.0.0.1:{LC_PROXY_PORT}/v1/chat/completions",
+        json={
+            "messages": [
+                {"role": "user", "content": "comment sont classifiées les questions générales journalières ? creative ou reasoning ?"}
+            ],
+            "stream": True,
+        },
+    )
+    check("T20 status 200", r20.status_code == 200, str(r20.status_code))
+    reasoning20 = "".join(sse_reasoning(r20.text))
+    check(
+        "T20 block announces the default effort",
+        "EFFORT par défaut" in reasoning20,
+        reasoning20[:200],
+    )
+    received20 = client20.get(f"http://127.0.0.1:{LC_BACKEND_PORT}/received").json()["bodies"]
+    check(
+        "T20 fallback effort applied (medium)",
+        (received20[-1].get("chat_template_kwargs") or {}).get("reasoning_effort") == "medium",
+        json.dumps(received20[-1].get("chat_template_kwargs")),
     )
 
     # ---- T9: sidecar dead -> fallback DEFAULT_REASONING_EFFORT=medium ----
