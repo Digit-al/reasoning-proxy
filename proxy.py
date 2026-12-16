@@ -277,15 +277,33 @@ def _sse_data_chunk(sse_event: bytes) -> dict | None:
     return None
 
 
+def _delta_carries_output(delta: Any) -> bool:
+    """True when a streaming delta actually carries generated output:
+    non-empty ``content``, reasoning text (``reasoning``/``reasoning_content``)
+    or tool calls. False for the opening role-only chunk (``delta.role`` with
+    an empty ``content``) that llama.cpp emits at stream open, well BEFORE any
+    token is generated: with slow-prefill models (ex. GLM) that chunk can
+    arrive seconds before the first real token, and treating it as a token
+    would report a stream-open TTFT instead of the first-token TTFT."""
+    if not isinstance(delta, dict):
+        return False
+    for key in ("content", "reasoning", "reasoning_content", "text"):
+        v = delta.get(key)
+        if isinstance(v, str) and v != "":
+            return True
+    return bool(delta.get("tool_calls")) or bool(delta.get("function_call"))
+
+
 def _announce_route(model: Any, task: str | None, effort: str | None,
                     origin: str, backend: str, note: str | None = None,
                     scale: str | None = None) -> bytes:
     """Build the reasoning-box announcement of a routing decision.
 
     The block is left OPEN: it is closed (``TTFT`` + ``===== FIN =====``)
-    by the streaming generator right after the first backend byte, so the
-    TTFT (arrival of the request -> first byte from the backend) is
-    reported to the client.
+    by the streaming generator right after the first REAL backend token
+    (the first chunk that carries generated output — see
+    ``_delta_carries_output``), so the TTFT (arrival of the request ->
+    first generated token) is reported to the client.
     """
     if scale is None:
         scale = "échelle créative" if task == "creative" else "échelle raisonnement"
@@ -1016,10 +1034,12 @@ async def proxy(request: Request, path: str):
                     # endings.
                     buf = (buf + chunk).replace(b"\r\n", b"\n")
                     # Inspect complete SSE events to find the first real
-                    # token from the backend: the first chunk that is not
-                    # one of our own announcements (id prefixed "rproxy-").
-                    # Keepalives and other non-chunk events do not count as
-                    # tokens.
+                    # token from the backend: the first chunk that actually
+                    # CARRIES OUTPUT (non-empty content, reasoning text or
+                    # tool calls). Keepalives, our own announcements and the
+                    # opening role-only chunk (delta.role + content "" that
+                    # llama.cpp emits at stream open, before prefill ends)
+                    # do not count as tokens.
                     while True:
                         idx = buf.find(b"\n\n")
                         if idx < 0:
@@ -1031,16 +1051,28 @@ async def proxy(request: Request, path: str):
                             data is not None
                             and str(data.get("id", "")).startswith("rproxy-")
                         )
+                        # A real token carries generated output; events that
+                        # could not be parsed but look like chunks keep the
+                        # "treat as a token to be safe" behaviour (sentinel
+                        # dict exactly {"id": ""} from _sse_data_chunk).
+                        is_token = (
+                            data is not None
+                            and not is_announce
+                            and (
+                                set(data) == {"id"}
+                                or any(
+                                    _delta_carries_output(c.get("delta"))
+                                    for c in data.get("choices", [])
+                                    if isinstance(c, dict)
+                                )
+                            )
+                        )
                         if block_open:
                             log.info(
-                                "SSE event inspected (block open): data=%s announce=%s bytes=%r",
-                                data is not None, is_announce, event[:300],
+                                "SSE event inspected (block open): data=%s announce=%s token=%s bytes=%r",
+                                data is not None, is_announce, is_token, event[:300],
                             )
-                        if (
-                            block_open
-                            and data is not None
-                            and not is_announce
-                        ):
+                        if block_open and is_token:
                             block_open = False
                             ttft = time.time() - arrived_at
                             log.info("block CLOSED on first token, ttft=%.2f s", ttft)
