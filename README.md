@@ -79,6 +79,23 @@ CREATIVE_BACKEND=http://127.0.0.1:8082 \
 CREATIVE_EFFORTS="low medium high" \
 CREATIVE_MODEL=mon-llm-creatif \
 python3 proxy.py
+
+# GLM 5.3 / GLM 5.3-Flash : UN SEUL LLM pour les tâches reasoning ET creative.
+# GLM n'accepte que low / high / max (défaut = max) : une valeur non reconnue
+# (ex. "medium") est silencieusement résolue en "max" par le chat template.
+# Il faut donc aligner les deux échelles et JAMAIS injecter autre chose.
+LLAMA_BACKEND=http://127.0.0.1:8081 \
+EFFORTS="low high max" \
+CREATIVE_EFFORTS="low high max" \
+DEFAULT_REASONING_EFFORT=high \
+python3 proxy.py
+# Notes :
+# - CREATIVE_BACKEND reste vide : GLM gère les deux types de tâches ;
+# - DEFAULT_REASONING_EFFORT doit être low/high/max (jamais "medium") ;
+# - le raisonnement de GLM est toujours actif (pas d'off switch) et ses
+#   tokens de réflexion comptent dans max_tokens ;
+# - clear_thinking est un paramètre du chat template (défaut false) : à
+#   passer à true pour les tours de chat, hors injection du proxy.
 ```
 
 Docker :
