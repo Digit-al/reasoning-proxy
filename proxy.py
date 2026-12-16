@@ -327,9 +327,10 @@ def _announce_route(model: Any, task: str | None, effort: str | None,
     if scale is None:
         scale = "échelle créative" if task == "creative" else "échelle raisonnement"
     origin_fr = {
+        "decision": "decision model (llama.cpp)",
         "sidecar": "sidecar (LLM d'analyse)",
-        "default": "EFFORT par défaut (sidecar indisponible)",
-        "fallback": "EFFORT par défaut (sidecar indisponible)",
+        "default": "EFFORT par défaut (classifieur indisponible)",
+        "fallback": "EFFORT par défaut (classifieur indisponible)",
         "client": "spécifié par le client",
         "passthrough": "aucun effort (transfert tel quel)",
     }.get(origin, origin)
@@ -754,10 +755,11 @@ async def decide_route(
         else:
             (task, effort), dt = await ask_sidecar(conv, sidecar)
         effort = pick_effort_for(task, effort)
-        log.info("sidecar decided task=%s effort=%s (%.2fs)", task, effort, dt)
-        return task, effort, "sidecar"
+        origin = "decision" if CONFIG["systemone_url"] else "sidecar"
+        log.info("%s decided task=%s effort=%s (%.2fs)", origin, task, effort, dt)
+        return task, effort, origin
     except Exception as exc:
-        log.warning("sidecar unavailable (%s)", exc)
+        log.warning("classifier unavailable (%s)", exc)
         if CONFIG["default_effort"]:
             return (
                 "reasoning",

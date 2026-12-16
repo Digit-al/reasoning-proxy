@@ -703,8 +703,8 @@ def main() -> int:
     check("T19 status 200", r19.status_code == 200, str(r19.status_code))
     reasoning19 = "".join(sse_reasoning(r19.text))
     check(
-        "T19 meta-question -> Tâche: reasoning, source sidecar",
-        "Tâche: reasoning" in reasoning19 and "sidecar" in reasoning19,
+        "T19 meta-question -> Tâche: reasoning, source decision model",
+        "Tâche: reasoning" in reasoning19 and "decision model (llama.cpp)" in reasoning19,
         reasoning19[:200],
     )
     received19 = client19.get(f"http://127.0.0.1:{DM_BACKEND_PORT}/received").json()["bodies"]
