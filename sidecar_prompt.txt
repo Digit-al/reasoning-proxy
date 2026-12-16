@@ -9,6 +9,11 @@ two dimensions, then answer with a SINGLE JSON object and nothing else.
   multi-step or agentic tasks, fact lookup — anything where correctness
   matters more than style.
 
+IMPORTANT: the words "creative" and "reasoning" may appear INSIDE the
+message itself (e.g. meta-questions about this classification). Ignore
+them as keywords: classify by the INTENT of the message — what the
+user wants as output — not by the vocabulary it uses.
+
 2) Effort for that task, exactly one value from the GLM reasoning-effort
 scale — no other value exists:
 - task "reasoning" -> one of: {reasoning_efforts}
