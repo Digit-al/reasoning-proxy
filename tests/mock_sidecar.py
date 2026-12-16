@@ -3,6 +3,8 @@
 
 Answers the classifier JSON: {"task": "...", "effort": "..."}.
 The last user message drives the choice:
+- meta-question (mentions "classif" or BOTH "creative" and "reasoning")
+  -> {"task":"reasoning","effort":"low"}   (intent, not vocabulary)
 - contains "creative"/"poem"/"story"/"haiku"  -> {"task":"creative","effort":"low"}
 - contains "hard"/"proof"/"debug"/"quantum"   -> {"task":"reasoning","effort":"xhigh"}
 - otherwise                                   -> {"task":"reasoning","effort":"medium"}
@@ -28,6 +30,11 @@ def _classify(text: str) -> str:
             user_line = line[5:].strip()
             break
     t = user_line.lower() if user_line else text.lower()
+    # Meta-question about the classification itself (the words "creative"
+    # and "reasoning" appear INSIDE the message): judge the INTENT, not
+    # the vocabulary — see the IMPORTANT note in sidecar_prompt.txt.
+    if "classif" in t or ("creative" in t and "reasoning" in t):
+        return '{"task": "reasoning", "effort": "low"}'
     if any(w in t for w in ("poem", "haiku", "story", "poème", "saga")):
         return '{"task": "creative", "effort": "low"}'
     if any(w in t for w in ("hard", "proof", "debug", "quantum", "xhigh")):

@@ -624,6 +624,41 @@ def main() -> int:
         f"ttft={ttft17}",
     )
 
+    # ---- T18: meta-questions about the classification itself. The words
+    # "creative"/"reasoning" appear INSIDE the message; the sidecar must
+    # judge the INTENT (what the user wants as output), not the keywords.
+    # Real-world repro (prod, GLM 5.3 Flash): "comment sont classifiées les
+    # questions générales journalières ? creative ou reasoning ?" was
+    # mislabeled "creative" — the literal word "creative" in the message
+    # biased the classifier.
+    print("\n== T18: meta-question mentioning both labels -> reasoning (intent, not vocabulary) ==")
+    meta_question = (
+        "Question: Je sais que ça ne fait pas de différence dans mon cas, "
+        "mais comment sont classifiées les questions générales journalières ? "
+        "creative ou reasoning ?"
+    )
+    r18 = client.post(
+        f"{BASE}/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": meta_question}], "stream": True},
+    )
+    check("T18 status 200", r18.status_code == 200, str(r18.status_code))
+    r18_reasoning = "".join(sse_reasoning(r18.text))
+    check(
+        "T18 routing block announced",
+        "===== CHOIX DU ROUTEUR =====" in r18_reasoning,
+        r18_reasoning[:200],
+    )
+    check(
+        "T18 meta-question classified by INTENT -> reasoning",
+        "Tâche: reasoning" in r18_reasoning,
+        r18_reasoning[:400],
+    )
+    check(
+        "T18 meta-question effort low (quick lookup, not max)",
+        "Effort: low" in r18_reasoning,
+        r18_reasoning[:400],
+    )
+
     # ---- T9: sidecar dead -> fallback DEFAULT_REASONING_EFFORT=medium ----
     print("\n== T9: sidecar dead -> fallback effort ==")
     sidecar_proc = procs[0]  # started first
