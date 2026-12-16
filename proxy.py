@@ -56,6 +56,18 @@ SIDECAR_BASE_URL            sidecar OpenAI-compatible base URL
 SIDECAR_API_KEY             optional API key for the sidecar
 SIDECAR_MODEL               sidecar model name   (required)
 SIDECAR_TIMEOUT             sidecar HTTP timeout  (default 10 s)
+SIDECAR_SYSTEMONE_URL       optional: llama.cpp decision-model endpoint
+                            (e.g. http://127.0.0.1:3006/v1/systemone).
+                            When set, the sidecar chat LLM is replaced by
+                            a decision model that scores the task (choice:
+                            creative vs reasoning) and the effort (score
+                            over EFFORTS) in a single forward pass. Takes
+                            precedence over SIDECAR_BASE_URL/SIDECAR_MODEL.
+SIDECAR_MIN_CONFIDENCE      minimum task confidence for the decision
+                            model to be trusted (default 0.5). Below it,
+                            the request falls back to
+                            DEFAULT_REASONING_EFFORT like an unavailable
+                            sidecar.
 EFFORTS                     allowed values        (default "low medium high")
 EFFORTS                     allowed effort values (default
                             "low medium xhigh"). Drives BOTH the sidecar
@@ -128,6 +140,13 @@ CONFIG: dict[str, Any] = {
     "sidecar_key": _env("SIDECAR_API_KEY", ""),
     "sidecar_model": _env("SIDECAR_MODEL", ""),
     "sidecar_timeout": float(_env("SIDECAR_TIMEOUT", "10")),
+    # Optional llama.cpp decision model (/v1/systemone). When set, it
+    # replaces the sidecar chat LLM: one forward pass scores the task
+    # (choice) and the effort (score), with a confidence per answer.
+    "systemone_url": _env("SIDECAR_SYSTEMONE_URL", "").rstrip("/"),
+    # Below this task confidence, distrust the decision model and fall
+    # back to DEFAULT_REASONING_EFFORT (same path as a dead sidecar).
+    "min_confidence": float(_env("SIDECAR_MIN_CONFIDENCE", "0.5")),
     # Reasoning/agent task effort scale (main backend template).
     "efforts": [e.lower() for e in _env("EFFORTS", "low medium xhigh").split()],
     # Creative task effort scale (creative backend template). May differ
@@ -541,6 +560,112 @@ def pick_effort_for(task: str, effort: str | None) -> str | None:
     return "medium" if "medium" in scale else (scale[1] if len(scale) > 1 else scale[0])
 
 
+DECISION_TASK_INSTRUCTIONS = (
+    "Does the user want creative writing or a factual/analytical answer?"
+)
+# The options are DESCRIBED, not just named: the decision model scores the
+# intent of the message, not its vocabulary — meta-questions that merely
+# contain the words "creative"/"reasoning" cannot bias it the way they
+# biased the sidecar chat LLM.
+DECISION_TASK_CRITERIA = {
+    "creative": (
+        "writing, storytelling, brainstorming, marketing copy, lyrics, "
+        "role-play, open-ended expression, rewriting for style"
+    ),
+    "reasoning": (
+        "analysis, math/logic, coding, debugging, planning, multi-step or "
+        "agentic tasks, fact lookup — correctness matters more than style"
+    ),
+}
+DECISION_EFFORT_INSTRUCTIONS = (
+    "How much reasoning effort does this need?"
+)
+# Description per effort token, keyed by the EFFORTS scale. Unknown tokens
+# (custom scales) fall back to the token itself as its own criterion.
+DECISION_EFFORT_CRITERIA = {
+    "low": "simple request, quick lookup, short direct output",
+    "medium": "everyday work, standard coding, multi-part analysis, safe default",
+    "high": "everyday work, standard coding, multi-part analysis, safe default",
+    "xhigh": "exceptional complexity, hard math, multi-step planning, agentic runs",
+    "max": "exceptional complexity, hard math, multi-step planning, agentic runs",
+}
+
+
+async def ask_decision_model(
+    conv: str, client: httpx.AsyncClient
+) -> tuple[tuple[str, str | None], float]:
+    """Ask a llama.cpp decision model (/v1/systemone) to classify the
+    last message as ``(task, effort)``.
+
+    One forward pass scores BOTH questions:
+    - ``task`` as a choice between the two described criteria — the
+      options are *described*, so the model judges the INTENT of the
+      message, not its vocabulary (meta-questions that merely contain
+      the words "creative"/"reasoning" are not lexically biased);
+    - ``effort`` as a score over the EFFORTS scale (e.g. low/high/max),
+      returned as the expected level (can fall between two levels).
+
+    The task confidence gates the answer: below SIDECAR_MIN_CONFIDENCE
+    the request falls back to the default-effort path, exactly like an
+    unavailable sidecar — rather than trusting a coin toss.
+    """
+    url = CONFIG["systemone_url"]
+    efforts = CONFIG["efforts"]
+    payload = {
+        "state": conv,
+        "questions": {
+            "task": {
+                "type": "choice",
+                "instructions": DECISION_TASK_INSTRUCTIONS,
+                "criteria": DECISION_TASK_CRITERIA,
+            },
+            "effort": {
+                "type": "score",
+                "instructions": DECISION_EFFORT_INSTRUCTIONS,
+                "criteria": [DECISION_EFFORT_CRITERIA.get(e, e) for e in efforts],
+            },
+        },
+    }
+    t0 = time.monotonic()
+    resp = await client.post(url, json=payload)
+    resp.raise_for_status()
+    answers = (resp.json() or {}).get("answers") or {}
+    task_ans = answers.get("task") or {}
+    choice = (task_ans.get("choice") or "").strip().lower()
+    confidence = float(task_ans.get("confidence") or 0.0)
+    if any(w in choice for w in ("crea", "créa")):
+        task = "creative"
+    else:
+        task = "reasoning"
+    if confidence < CONFIG["min_confidence"]:
+        log.warning(
+            "decision model confidence too low (%.2f < %.2f, choice=%r)",
+            confidence,
+            CONFIG["min_confidence"],
+            choice,
+        )
+        raise ValueError(f"decision model confidence below threshold: {confidence}")
+    effort_ans = answers.get("effort") or {}
+    try:
+        idx = int(round(float(effort_ans.get("score"))))
+    except (TypeError, ValueError):
+        idx = 1 if len(efforts) > 1 else 0
+    idx = max(0, min(idx, len(efforts) - 1))
+    token = efforts[idx]
+    dt = time.monotonic() - t0
+    log.debug(
+        "decision model raw answers (dt=%.2fs): %s", dt, json.dumps(answers)
+    )
+    log.info(
+        "decision model task=%s conf=%.2f effort=%s (score %s)",
+        task,
+        confidence,
+        token,
+        effort_ans.get("score"),
+    )
+    return (task, token), dt
+
+
 async def ask_sidecar(prompt_text: str, sidecar: httpx.AsyncClient) -> tuple[tuple[str, str | None], float]:
     """Ask the sidecar model to classify the last message as
     ``(task, effort)`` via a JSON answer."""
@@ -615,7 +740,7 @@ async def decide_route(
     be produced); ``effort`` is validated against the scale of the task.
     """
     conv = build_conversation_text(body)
-    if not CONFIG["sidecar_model"] or not conv.strip():
+    if (not CONFIG["sidecar_model"] and not CONFIG["systemone_url"]) or not conv.strip():
         if CONFIG["default_effort"]:
             return (
                 "reasoning",
@@ -624,7 +749,10 @@ async def decide_route(
             )
         return None, None, "passthrough"
     try:
-        (task, effort), dt = await ask_sidecar(conv, sidecar)
+        if CONFIG["systemone_url"]:
+            (task, effort), dt = await ask_decision_model(conv, sidecar)
+        else:
+            (task, effort), dt = await ask_sidecar(conv, sidecar)
         effort = pick_effort_for(task, effort)
         log.info("sidecar decided task=%s effort=%s (%.2fs)", task, effort, dt)
         return task, effort, "sidecar"
@@ -686,6 +814,7 @@ async def proxy_health() -> dict:
         "creative_backend": CONFIG["creative_backend"] or None,
         "creative_model": CONFIG["creative_model"] or None,
         "sidecar": CONFIG["sidecar_model"] or None,
+        "decision_model": CONFIG["systemone_url"] or None,
         "efforts": CONFIG["efforts"],
         "creative_efforts": CONFIG["creative_efforts"],
         "default_effort": CONFIG["default_effort"] or None,
